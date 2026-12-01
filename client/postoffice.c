@@ -225,6 +225,14 @@ bool aemu_post_office_pdp_force_revive(void *pdp_handle){
 	return revived;
 }
 
+bool aemu_post_office_pdp_tx_progress(void *pdp_handle, uint64_t *acked, uint32_t *inflight){
+	struct pdp_session *session = (struct pdp_session *)pdp_handle;
+	if (session == NULL || session->dead || session->abort || session->sock < 0){
+		return false;
+	}
+	return native_tcp_tx_progress(session->sock, acked, inflight);
+}
+
 static bool pdp_reconnect(struct pdp_session *session){
 	session->sends_since_revive = 0;
 

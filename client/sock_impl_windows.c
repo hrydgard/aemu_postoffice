@@ -280,6 +280,50 @@ void native_enable_keepalive(int fd){
 	#endif
 }
 
+// SIO_TCP_INFO (Windows 10 1703+). The SDK hides it and TCP_INFO_v0 below
+// NTDDI_WIN10_RS2, while this project targets older Windows; declare the same
+// ioctl and layout here. On an older Windows the ioctl fails and we return false.
+#ifndef SIO_TCP_INFO
+#define SIO_TCP_INFO _WSAIORW(IOC_VENDOR, 39)
+#endif
+typedef struct {
+	int State;
+	ULONG Mss;
+	ULONG64 ConnectionTimeMs;
+	BOOLEAN TimestampsEnabled;
+	ULONG RttUs;
+	ULONG MinRttUs;
+	ULONG BytesInFlight;
+	ULONG Cwnd;
+	ULONG SndWnd;
+	ULONG RcvWnd;
+	ULONG RcvBuf;
+	ULONG64 BytesOut;
+	ULONG64 BytesIn;
+	ULONG BytesReordered;
+	ULONG BytesRetrans;
+	ULONG FastRetrans;
+	ULONG DupAcksIn;
+	ULONG TimeoutEpisodes;
+	UCHAR SynRetrans;
+} aemu_tcp_info_v0;
+
+bool native_tcp_tx_progress(int fd, uint64_t *acked, uint32_t *inflight){
+	if (fd < 0 || !acked || !inflight){
+		return false;
+	}
+	DWORD version = 0, returned = 0;
+	aemu_tcp_info_v0 info;
+	memset(&info, 0, sizeof(info));
+	if (WSAIoctl((SOCKET)fd, SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &returned, NULL, NULL) != 0 ||
+		info.BytesOut < info.BytesInFlight){
+		return false;
+	}
+	*acked = (uint64_t)(info.BytesOut - info.BytesInFlight);
+	*inflight = (uint32_t)info.BytesInFlight;
+	return true;
+}
+
 bool native_replace_tcp_sock(int old_fd, int new_fd){
 	// Socket handles cannot be renumbered; the caller swaps the handle and
 	// keeps the session's stable identity instead.

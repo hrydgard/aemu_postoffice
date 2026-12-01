@@ -193,3 +193,8 @@ bool native_replace_tcp_sock(int old_fd, int new_fd){
 	(void)old_fd; (void)new_fd;
 	return false;
 }
+
+bool native_tcp_tx_progress(int fd, uint64_t *acked, uint32_t *inflight){
+	(void)fd; (void)acked; (void)inflight;
+	return false;
+}

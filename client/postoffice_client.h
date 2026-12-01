@@ -81,6 +81,8 @@ unsigned int aemu_post_office_pdp_bytes_received(void *pdp_handle);
 // Reconnect a PDP session that stays silent although its peer is sending.
 // Skips the error budget but never runs under an in-flight operation.
 bool aemu_post_office_pdp_force_revive(void *pdp_handle);
+// Upload progress of a PDP session's relay stream (see native_tcp_tx_progress).
+bool aemu_post_office_pdp_tx_progress(void *pdp_handle, uint64_t *acked, uint32_t *inflight);
 // Take the first complete buffered datagram whose payload starts with the 4
 // bytes at `magic`, wherever it is queued; other datagrams keep their order.
 int aemu_post_office_pdp_take_marked(void *pdp_handle, const char *magic, char *pdp_mac, int *pdp_port, char *buf, int *len);

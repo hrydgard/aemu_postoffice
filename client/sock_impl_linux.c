@@ -1,6 +1,8 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <stddef.h>
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -292,6 +294,26 @@ void native_enable_keepalive(int fd){
 	int thin = 1;
 	setsockopt(fd, IPPROTO_TCP, TCP_THIN_LINEAR_TIMEOUTS, &thin, sizeof(thin));
 	#endif
+}
+
+bool native_tcp_tx_progress(int fd, uint64_t *acked, uint32_t *inflight){
+	if (fd < 0 || !acked || !inflight){
+		return false;
+	}
+	struct tcp_info info;
+	memset(&info, 0, sizeof(info));
+	socklen_t length = sizeof(info);
+	if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &length) != 0 ||
+		length < offsetof(struct tcp_info, tcpi_bytes_acked) + sizeof(info.tcpi_bytes_acked)){
+		return false;
+	}
+	int queued = 0;
+	if (ioctl(fd, TIOCOUTQ, &queued) != 0 || queued < 0){
+		return false;
+	}
+	*acked = info.tcpi_bytes_acked;
+	*inflight = (uint32_t)queued;
+	return true;
 }
 
 bool native_replace_tcp_sock(int old_fd, int new_fd){

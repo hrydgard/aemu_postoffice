@@ -40,5 +40,8 @@ bool native_hung_up(int fd);
 void native_enable_keepalive(int fd);
 // Move new_fd onto old_fd's number and close new_fd. Returns false if unsupported.
 bool native_replace_tcp_sock(int old_fd, int new_fd);
+// Cumulative bytes the peer has acknowledged and bytes still unacknowledged
+// (or unsent) on a connected TCP socket. False where the OS cannot say.
+bool native_tcp_tx_progress(int fd, uint64_t *acked, uint32_t *inflight);
 
 #endif
