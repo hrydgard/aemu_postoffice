@@ -6,6 +6,8 @@ extern "C" {
 #endif
 
 void delay(int ms);
+// Monotonic seconds (network test simulator timing).
+double delay_now_seconds(void);
 
 #ifdef __cplusplus
 }

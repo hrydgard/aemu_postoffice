@@ -50,6 +50,11 @@ struct pdp_session{
 	unsigned int dropped_bytes;
 	unsigned int pumped_bytes;
 	unsigned int failures;
+	// Network test simulator (aemu_post_office_set_send_netsim): datagrams
+	// held back until their due time, oldest first. Owned by the sending thread.
+	void *netsim_head;
+	void *netsim_tail;
+	double netsim_last_due;
 };
 
 struct ptp_listen_session{

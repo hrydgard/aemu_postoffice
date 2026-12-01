@@ -23,6 +23,17 @@ void lock_drain_mutex(){
 void unlock_drain_mutex(){
 	sceKernelUnlockLwMutex(&drain_mutex, 1);
 }
+static SceLwMutexWorkarea netsim_mutex;
+void init_netsim_mutex(){
+	sceKernelCreateLwMutex(&netsim_mutex, "aemu_postoffice netsim_mutex", 0, 0, NULL);
+}
+void lock_netsim_mutex(){
+	sceKernelLockLwMutex(&netsim_mutex, 1, 0);
+}
+void unlock_netsim_mutex(){
+	sceKernelUnlockLwMutex(&netsim_mutex, 1);
+}
+
 int try_lock_drain_mutex(){
 	return sceKernelTryLockLwMutex(&drain_mutex, 1) == 0;
 }

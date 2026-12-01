@@ -117,6 +117,16 @@ bool aemu_post_office_pdp_stats(void *pdp_handle, struct aemu_post_office_pdp_st
 // By session slot (0..NUM_PDP_SESSIONS-1); false for an unused slot.
 bool aemu_post_office_pdp_stats_at(int index, struct aemu_post_office_pdp_stats *out);
 
+// Network test simulator (RollbackPSPTekken v1.0.5; off unless a test sets it).
+// Every PDP send is held back delay_ms before it is written to the relay, in
+// order. retransmit_per_mille of the datagrams behave like a TCP segment that
+// was lost and resent (+250 ms), holding back the ones after it, as the relay's
+// TCP stream would. 0, 0 sends at once again (after the held ones).
+void aemu_post_office_set_send_netsim(int delay_ms, int retransmit_per_mille);
+// Sends held datagrams that are due on every session. Call every few ms (the
+// relay pump does) so a datagram goes out on time even if nothing follows it.
+void aemu_post_office_netsim_tick(void);
+
 int pdp_get_native_sock(void *pdp_handle);
 int ptp_get_native_sock(void *ptp_handle);
 int ptp_listen_get_native_sock(void *ptp_listen_handle);

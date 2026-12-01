@@ -25,4 +25,14 @@ int try_lock_drain_mutex(){
 	return drain_mutex.try_lock() ? 1 : 0;
 }
 
+static std::mutex netsim_mutex;
+void init_netsim_mutex(){
+}
+void lock_netsim_mutex(){
+	netsim_mutex.lock();
+}
+void unlock_netsim_mutex(){
+	netsim_mutex.unlock();
+}
+
 }

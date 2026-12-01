@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -54,6 +55,7 @@ int aemu_post_office_init(){
 
 		init_sock_alloc_mutex();
 		init_drain_mutex();
+		init_netsim_mutex();
 	}else{
 		// re-run, close all opened sessions
 		for (int i = 0;i < NUM_PDP_SESSIONS;i++){
@@ -148,6 +150,10 @@ static void *pdp_create(void *addr, int addrlen, const char *pdp_mac, int pdp_po
 	if (pdp_revive_enabled){
 		native_enable_keepalive(sock);
 	}
+
+	session->netsim_head = NULL;
+	session->netsim_tail = NULL;
+	session->netsim_last_due = 0.0;
 
 	lock_drain_mutex();
 	session->pending_failure = false;
@@ -281,7 +287,7 @@ void *pdp_create_v4(const struct aemu_post_office_sock_addr *addr, const char *p
 	return pdp_create(&native_addr, sizeof(native_addr), pdp_mac, pdp_port, state);
 }
 
-int pdp_send(void *pdp_handle, const char *pdp_mac, int pdp_port, const char *buf, int len, bool non_block){
+static int pdp_send_now(void *pdp_handle, const char *pdp_mac, int pdp_port, const char *buf, int len, bool non_block){
 	if (pdp_handle == NULL){
 		return -1;
 	}
@@ -359,6 +365,146 @@ int pdp_send(void *pdp_handle, const char *pdp_mac, int pdp_port, const char *bu
 		}
 	}
 	return AEMU_POSTOFFICE_CLIENT_OK;
+}
+
+// Network test simulator.
+static volatile int netsim_delay_ms = 0;
+static volatile int netsim_retransmit_per_mille = 0;
+static unsigned int netsim_random = 0x2545F491u;
+
+void aemu_post_office_set_send_netsim(int delay_ms, int retransmit_per_mille){
+	netsim_delay_ms = delay_ms < 0 ? 0 : delay_ms;
+	netsim_retransmit_per_mille = retransmit_per_mille < 0 ? 0 : retransmit_per_mille > 1000 ? 1000 : retransmit_per_mille;
+}
+
+struct netsim_packet{
+	struct netsim_packet *next;
+	double due;
+	char mac[6];
+	int port;
+	int len;
+	char data[];
+};
+
+static void netsim_free_all(struct pdp_session *session){
+	struct netsim_packet *packet = (struct netsim_packet *)session->netsim_head;
+	while (packet != NULL){
+		struct netsim_packet *next = packet->next;
+		free(packet);
+		packet = next;
+	}
+	session->netsim_head = NULL;
+	session->netsim_tail = NULL;
+	session->netsim_last_due = 0.0;
+}
+
+// Sends the held datagrams that are due, oldest first.
+static int netsim_flush(struct pdp_session *session){
+	const double now = delay_now_seconds();
+	while (session->netsim_head != NULL){
+		struct netsim_packet *packet = (struct netsim_packet *)session->netsim_head;
+		if (packet->due > now){
+			break;
+		}
+		int status = pdp_send_now(session, packet->mac, packet->port, packet->data, packet->len, true);
+		if (status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK){
+			break;
+		}
+		session->netsim_head = packet->next;
+		if (session->netsim_head == NULL){
+			session->netsim_tail = NULL;
+		}
+		free(packet);
+		if (status == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD){
+			return status;
+		}
+	}
+	return AEMU_POSTOFFICE_CLIENT_OK;
+}
+
+int pdp_send(void *pdp_handle, const char *pdp_mac, int pdp_port, const char *buf, int len, bool non_block){
+	if (pdp_handle == NULL){
+		return -1;
+	}
+	struct pdp_session *session = (struct pdp_session *)pdp_handle;
+	const int delay_ms = netsim_delay_ms, retransmit = netsim_retransmit_per_mille;
+	if (delay_ms == 0 && retransmit == 0 && session->netsim_head == NULL){
+		return pdp_send_now(pdp_handle, pdp_mac, pdp_port, buf, len, non_block);
+	}
+	if (session->dead || session->abort){
+		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+	}
+	if (len < 0 || len > AEMU_POSTOFFICE_PDP_BLOCK_MAX){
+		return AEMU_POSTOFFICE_CLIENT_OUT_OF_MEMORY;
+	}
+	lock_netsim_mutex();
+	if (netsim_flush(session) == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD){
+		unlock_netsim_mutex();
+		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+	}
+	struct netsim_packet *packet = (struct netsim_packet *)malloc(sizeof(struct netsim_packet) + (len > 0 ? len : 0));
+	if (packet == NULL){
+		unlock_netsim_mutex();
+		return AEMU_POSTOFFICE_CLIENT_OUT_OF_MEMORY;
+	}
+	double due = delay_now_seconds() + delay_ms / 1000.0;
+	netsim_random = netsim_random * 1664525u + 1013904223u;
+	if (retransmit > 0 && (int)((netsim_random >> 8) % 1000) < retransmit){
+		due += 0.25;
+	}
+	// One relay TCP stream: nothing overtakes a datagram held before it.
+	if (due < session->netsim_last_due){
+		due = session->netsim_last_due;
+	}
+	session->netsim_last_due = due;
+	packet->next = NULL;
+	packet->due = due;
+	memcpy(packet->mac, pdp_mac, 6);
+	packet->port = pdp_port;
+	packet->len = len;
+	if (len > 0){
+		memcpy(packet->data, buf, len);
+	}
+	if (session->netsim_tail != NULL){
+		((struct netsim_packet *)session->netsim_tail)->next = packet;
+	}else{
+		session->netsim_head = packet;
+	}
+	session->netsim_tail = packet;
+	unlock_netsim_mutex();
+	return AEMU_POSTOFFICE_CLIENT_OK;
+}
+
+void aemu_post_office_netsim_tick(void){
+	lock_netsim_mutex();
+	for (int i = 0;i < NUM_PDP_SESSIONS;i++){
+		struct pdp_session *session = &pdp_sessions[i];
+		if (session->netsim_head == NULL || session->sock < 0 || session->dead || session->abort){
+			continue;
+		}
+		netsim_flush(session);
+	}
+	unlock_netsim_mutex();
+}
+
+// Before a session closes: what was "on the wire" still arrives, as a real
+// TCP stream delivers its data after close. Gives up after 3 s.
+static void netsim_drain_before_close(struct pdp_session *session){
+	const double give_up = delay_now_seconds() + 3.0;
+	for (;;){
+		lock_netsim_mutex();
+		if (session->netsim_head != NULL && !session->dead){
+			netsim_flush(session);
+		}
+		const bool done = session->netsim_head == NULL || session->dead;
+		if (done || delay_now_seconds() >= give_up){
+			netsim_free_all(session);
+			unlock_netsim_mutex();
+			return;
+		}
+		unlock_netsim_mutex();
+		delay(2);
+	}
 }
 
 static int peek_ring_buf(uint8_t *dst, int dst_size, const uint8_t *ring_buf, int ring_buf_size, int ring_buf_begin, int ring_buf_used){
@@ -723,6 +869,10 @@ void pdp_delete(void *pdp_handle){
 	}
 	struct pdp_session *session = (struct pdp_session *)pdp_handle;
 
+	if (session->netsim_head != NULL){
+		netsim_drain_before_close(session);
+	}
+
 	// abort on-going ops
 	session->abort = true;
 
@@ -730,6 +880,10 @@ void pdp_delete(void *pdp_handle){
 	do{
 		delay(50);
 	}while(session->sending || session->recving);
+
+	lock_netsim_mutex();
+	netsim_free_all(session);
+	unlock_netsim_mutex();
 
 	// The background pump reads sessions under the drain mutex.
 	lock_drain_mutex();
