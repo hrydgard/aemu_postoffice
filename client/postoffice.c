@@ -624,6 +624,91 @@ static int pdp_recv_or_peek(void *pdp_handle, char *pdp_mac, int *pdp_port, char
 	return result;
 }
 
+// Take the first complete datagram whose payload starts with `magic` (4 bytes)
+// from anywhere in the received-but-unread data, keeping every other datagram
+// in its original order. Host control datagrams use this to get past native
+// datagrams that a frozen game is not reading (v0.6: the end-of-round
+// agreement waited behind the game's own packets until both sides timed out).
+// Returns OK with the datagram, WOULD_BLOCK when none is buffered, DATA_TRUNC
+// (nothing taken) when it is larger than *len, or SESSION_DEAD.
+int aemu_post_office_pdp_take_marked(void *pdp_handle, const char *magic, char *pdp_mac, int *pdp_port, char *buf, int *len){
+	if (pdp_handle == NULL || magic == NULL || pdp_mac == NULL || pdp_port == NULL || buf == NULL || len == NULL){
+		return AEMU_POSTOFFICE_CLIENT_UNKNOWN;
+	}
+	struct pdp_session *session = (struct pdp_session *)pdp_handle;
+	if (session->dead || session->abort){
+		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+	}
+	session->recving = true;
+	lock_drain_mutex();
+	int result = pdp_drain_blocks_to_ring_buf(session, false);
+	if (result == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD){
+		unlock_drain_mutex();
+		session->recving = false;
+		return result;
+	}
+	const int ring_size = (int)sizeof(session->recv_ring_buf);
+	// Only complete datagrams: a block still being received stays at the end.
+	int complete = session->recv_ring_buf_used;
+	if (session->bytes_till_next_header > 0){
+		complete = complete - ((int)sizeof(aemu_postoffice_pdp) + session->last_block_size - session->bytes_till_next_header);
+	}
+	result = AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
+	int offset = 0;
+	while (offset + (int)sizeof(aemu_postoffice_pdp) <= complete){
+		aemu_postoffice_pdp header;
+		peek_ring_buf((uint8_t *)&header, sizeof(header), (uint8_t *)session->recv_ring_buf, ring_size,
+			(session->recv_ring_buf_start + offset) % ring_size, session->recv_ring_buf_used - offset);
+		if (header.size > AEMU_POSTOFFICE_PDP_BLOCK_MAX){
+			break;
+		}
+		const int payload = (int)header.size;
+		const int block = (int)sizeof(header) + payload;
+		if (offset + block > complete){
+			break;
+		}
+		uint8_t head[4] = {0, 0, 0, 0};
+		if (payload >= 4){
+			peek_ring_buf(head, 4, (uint8_t *)session->recv_ring_buf, ring_size,
+				(session->recv_ring_buf_start + offset + (int)sizeof(header)) % ring_size, session->recv_ring_buf_used - offset - (int)sizeof(header));
+		}
+		if (payload >= 4 && memcmp(head, magic, 4) == 0){
+			if (payload > *len){
+				*len = payload;
+				result = AEMU_POSTOFFICE_CLIENT_SESSION_DATA_TRUNC;
+				break;
+			}
+			memcpy(pdp_mac, header.addr, 6);
+			*pdp_port = header.port;
+			peek_ring_buf((uint8_t *)buf, payload, (uint8_t *)session->recv_ring_buf, ring_size,
+				(session->recv_ring_buf_start + offset + (int)sizeof(header)) % ring_size, session->recv_ring_buf_used - offset - (int)sizeof(header));
+			*len = payload;
+			// Close the gap: move the earlier datagrams forward by one block,
+			// so the later ones (and any partial block) keep their positions.
+			for (int i = offset - 1; i >= 0; i--){
+				session->recv_ring_buf[(session->recv_ring_buf_start + i + block) % ring_size] =
+					session->recv_ring_buf[(session->recv_ring_buf_start + i) % ring_size];
+			}
+			session->recv_ring_buf_start = (session->recv_ring_buf_start + block) % ring_size;
+			session->recv_ring_buf_used = session->recv_ring_buf_used - block;
+			// The last complete block may not be counted yet (it is added when
+			// the next header arrives); every earlier one already is.
+			const bool uncounted = session->bytes_till_next_header == 0 && session->last_block_size != 0 && offset + block == complete;
+			if (uncounted){
+				session->last_block_size = 0;
+			}else{
+				session->buffered_data = session->buffered_data - payload;
+			}
+			result = AEMU_POSTOFFICE_CLIENT_OK;
+			break;
+		}
+		offset = offset + block;
+	}
+	unlock_drain_mutex();
+	session->recving = false;
+	return result;
+}
+
 int pdp_recv(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len, bool non_block){
 	return pdp_recv_or_peek(pdp_handle, pdp_mac, pdp_port, buf, len, non_block, false);
 }
