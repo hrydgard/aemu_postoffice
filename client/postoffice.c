@@ -140,48 +140,35 @@ int pdp_send(void *pdp_handle, const char *pdp_mac, int pdp_port, const char *bu
 		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
 	}
 
-	if (len > AEMU_POSTOFFICE_PDP_BLOCK_MAX){
+	if (len < 0 || len > AEMU_POSTOFFICE_PDP_BLOCK_MAX){
 		LOG("%s: failed sending data, data too big, %d\n", __func__, len);
 		return AEMU_POSTOFFICE_CLIENT_OUT_OF_MEMORY;
 	}
 
-	// Write header
+	// Keep one datagram in one initial TCP write. Separate header/payload
+	// writes add syscalls and can put the small header on the wire alone.
+	// The bounded stack buffer avoids per-input heap allocations. Partial
+	// writes still finish through the existing send helper before returning.
 	struct aemu_postoffice_pdp pdp_header = {
 		.port = pdp_port,
 		.size = len
 	};
 	memcpy(pdp_header.addr, pdp_mac, 6);
+	char packet[sizeof(pdp_header) + AEMU_POSTOFFICE_PDP_BLOCK_MAX];
+	memcpy(packet, &pdp_header, sizeof(pdp_header));
+	if (len) memcpy(packet + sizeof(pdp_header), buf, len);
 
 	session->sending = true;
-	int send_status = native_send_till_done(session->sock, (char *)&pdp_header, sizeof(pdp_header), non_block, &session->abort);
+	int send_status = native_send_till_done(session->sock, packet, sizeof(pdp_header) + len, non_block, &session->abort);
 	session->sending = false;
 	if (send_status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK){
 		return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 	}
 	if (send_status == NATIVE_SOCK_ABORTED){
-		// getting aborted
 		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
 	}
-
 	if (send_status < 0){
-		// Error
-		LOG("%s: failed sending header\n", __func__);
-		session->dead = true;
-		native_close_tcp_sock(session->sock);
-		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
-	}
-
-	session->sending = true;
-	send_status = native_send_till_done(session->sock, buf, len, false, &session->abort);
-	session->sending = false;
-	if (send_status == NATIVE_SOCK_ABORTED){
-		// getting aborted
-		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
-	}
-
-	if (send_status < 0){
-		// Error
-		LOG("%s: failed sending data\n", __func__);
+		LOG("%s: failed sending datagram\n", __func__);
 		session->dead = true;
 		native_close_tcp_sock(session->sock);
 		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
