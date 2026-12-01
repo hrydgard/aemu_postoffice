@@ -564,7 +564,7 @@ static int pdp_drain_blocks_to_ring_buf(struct pdp_session *session, bool backgr
 	}
 }
 
-int pdp_recv(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len, bool non_block){
+static int pdp_recv_or_peek(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len, bool non_block, bool peek){
 	if (pdp_handle == NULL){
 		return -1;
 	}
@@ -609,6 +609,10 @@ int pdp_recv(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len
 	if (header.size > *len){
 		*len = header.size;
 		result = AEMU_POSTOFFICE_CLIENT_SESSION_DATA_TRUNC;
+	}else if (peek){
+		peek_ring_buf((uint8_t *)buf, header.size, (uint8_t *)session->recv_ring_buf, sizeof(session->recv_ring_buf),
+			(session->recv_ring_buf_start + sizeof(header)) % sizeof(session->recv_ring_buf), session->recv_ring_buf_used - sizeof(header));
+		*len = header.size;
 	}else{
 		consume_ring_buf((uint8_t *)&header, sizeof(header), (uint8_t *)session->recv_ring_buf, sizeof(session->recv_ring_buf), &session->recv_ring_buf_start, &session->recv_ring_buf_used);
 		consume_ring_buf((uint8_t *)buf, header.size, (uint8_t *)session->recv_ring_buf, sizeof(session->recv_ring_buf), &session->recv_ring_buf_start, &session->recv_ring_buf_used);
@@ -618,6 +622,14 @@ int pdp_recv(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len
 	unlock_drain_mutex();
 	session->recving = false;
 	return result;
+}
+
+int pdp_recv(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len, bool non_block){
+	return pdp_recv_or_peek(pdp_handle, pdp_mac, pdp_port, buf, len, non_block, false);
+}
+
+int pdp_peek_packet(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len){
+	return pdp_recv_or_peek(pdp_handle, pdp_mac, pdp_port, buf, len, true, true);
 }
 
 void pdp_delete(void *pdp_handle){
