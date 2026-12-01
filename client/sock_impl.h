@@ -36,5 +36,9 @@ int native_recv(int fd, char *buf, int len);
 int native_peek(int fd, char *buf, int len);
 bool native_send_buf_not_full(int fd);
 bool native_hung_up(int fd);
+// Detect a peer that vanished without closing (idle 2s, then 3 probes 1s apart).
+void native_enable_keepalive(int fd);
+// Move new_fd onto old_fd's number and close new_fd. Returns false if unsupported.
+bool native_replace_tcp_sock(int old_fd, int new_fd);
 
 #endif

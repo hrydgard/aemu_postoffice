@@ -1,4 +1,9 @@
 #include <winsock2.h>
+// ws2tcpip.h brings ws2ipdef.h: TCP_KEEPALIVE, TCP_KEEPINTVL, TCP_KEEPCNT and
+// TCP_MAXRT. Without it native_enable_keepalive compiled to SO_KEEPALIVE only
+// (two hour idle), so a dead relay link on Windows was never detected.
+#include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <windows.h>
 #include <profileapi.h>
 
@@ -252,4 +257,32 @@ bool native_hung_up(int fd){
 		return false;
 	}
 	return true;
+}
+
+void native_enable_keepalive(int fd){
+	DWORD on = 1, idle = 2, interval = 1, count = 3, max_retransmit_seconds = 3;
+	setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (char *)&on, sizeof(on));
+	#ifdef TCP_KEEPALIVE
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, (char *)&idle, sizeof(idle));
+	#endif
+	#ifdef TCP_KEEPINTVL
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, (char *)&interval, sizeof(interval));
+	#endif
+	#ifdef TCP_KEEPCNT
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, (char *)&count, sizeof(count));
+	#endif
+	// Bound sent data that stays unacknowledged (Windows' TCP_USER_TIMEOUT).
+	#ifdef TCP_MAXRT
+	setsockopt(fd, IPPROTO_TCP, TCP_MAXRT, (char *)&max_retransmit_seconds, sizeof(max_retransmit_seconds));
+	#endif
+	#if !defined(TCP_KEEPALIVE) || !defined(TCP_KEEPINTVL) || !defined(TCP_KEEPCNT) || !defined(TCP_MAXRT)
+	#error "Relay keepalive options must be available on Windows"
+	#endif
+}
+
+bool native_replace_tcp_sock(int old_fd, int new_fd){
+	// Socket handles cannot be renumbered; the caller swaps the handle and
+	// keeps the session's stable identity instead.
+	(void)old_fd; (void)new_fd;
+	return false;
 }

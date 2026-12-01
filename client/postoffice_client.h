@@ -68,6 +68,19 @@ int ptp_send_buf_not_full(void *pdp_handle);
 int ptp_listen_has_request(void *pdp_listen_handler);
 int ptp_is_dead(void *ptp_handle);
 
+// When enabled, a PDP session whose relay TCP connection fails while receiving
+// reconnects with the same init packet and keeps its native socket number, so
+// callers keep their handle and identity. Data in flight is lost, as with UDP.
+// Needs dup2 (POSIX); elsewhere the session dies as before. Also enables TCP
+// keepalive on PDP connections so a silently closed connection is detected.
+void aemu_post_office_set_pdp_revive(bool enabled);
+unsigned int aemu_post_office_pdp_revives(void);
+// Bytes received on a PDP session's relay stream so far (wraps).
+unsigned int aemu_post_office_pdp_bytes_received(void *pdp_handle);
+// Reconnect a PDP session that stays silent although its peer is sending.
+// Skips the error budget but never runs under an in-flight operation.
+bool aemu_post_office_pdp_force_revive(void *pdp_handle);
+
 int pdp_get_native_sock(void *pdp_handle);
 int ptp_get_native_sock(void *ptp_handle);
 int ptp_listen_get_native_sock(void *ptp_listen_handle);

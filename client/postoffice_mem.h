@@ -21,6 +21,16 @@ struct pdp_session{
 	int last_block_size;
 	bool recving;
 	bool sending;
+	// Kept for reconnecting with the original init packet.
+	char server_addr[sizeof(native_sock6_addr) > sizeof(native_sock_addr) ? sizeof(native_sock6_addr) : sizeof(native_sock_addr)];
+	int server_addrlen;
+	int revives_since_data;
+	int sends_since_revive;
+	// The first native socket number. Stays fixed across revives, so callers
+	// can identify the session even where a socket cannot be renumbered.
+	int identity;
+	// Bytes read from the relay stream; lets a caller see a silent link.
+	unsigned int bytes_received;
 };
 
 struct ptp_listen_session{

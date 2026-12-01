@@ -183,3 +183,13 @@ bool native_hung_up(int fd){
 	}
 	return true;
 }
+
+void native_enable_keepalive(int fd){
+	(void)fd;
+}
+
+bool native_replace_tcp_sock(int old_fd, int new_fd){
+	// Socket handles cannot be renumbered here; callers keep the old behavior.
+	(void)old_fd; (void)new_fd;
+	return false;
+}

@@ -266,3 +266,43 @@ bool native_hung_up(int fd){
 	}
 	return true;
 }
+
+void native_enable_keepalive(int fd){
+	int on = 1, idle = 2, interval = 1, count = 3;
+	setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+	#ifdef TCP_KEEPIDLE
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+	#endif
+	#ifdef TCP_KEEPINTVL
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+	#endif
+	#ifdef TCP_KEEPCNT
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+	#endif
+	// Keepalive only probes an idle connection. Sent data that stays
+	// unacknowledged (a lost segment in exponential backoff) is bounded here.
+	#ifdef TCP_USER_TIMEOUT
+	unsigned int user_timeout_ms = 2500;
+	setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
+	#endif
+	// Game traffic is a thin stream (a few small datagrams in flight), so a
+	// lost segment rarely gets three duplicate ACKs and waits for the RTO.
+	// Keep the RTO linear instead of 200/400/800 ms on a lossy mobile uplink.
+	#ifdef TCP_THIN_LINEAR_TIMEOUTS
+	int thin = 1;
+	setsockopt(fd, IPPROTO_TCP, TCP_THIN_LINEAR_TIMEOUTS, &thin, sizeof(thin));
+	#endif
+}
+
+bool native_replace_tcp_sock(int old_fd, int new_fd){
+	if (old_fd < 0 || new_fd < 0 || old_fd == new_fd){
+		return false;
+	}
+	// dup2 atomically closes the old connection and reuses its number.
+	if (dup2(new_fd, old_fd) == -1){
+		LOG("%s: dup2 failed, %s\n", __func__, strerror(errno));
+		return false;
+	}
+	close(new_fd);
+	return true;
+}

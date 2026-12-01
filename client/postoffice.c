@@ -12,6 +12,17 @@
 
 #include "../aemu_postoffice_packets.h"
 
+static bool pdp_revive_enabled = false;
+static unsigned int pdp_revive_total = 0;
+
+void aemu_post_office_set_pdp_revive(bool enabled){
+	pdp_revive_enabled = enabled;
+}
+
+unsigned int aemu_post_office_pdp_revives(void){
+	return pdp_revive_total;
+}
+
 int aemu_post_office_init(){
 	static bool first_run = true;
 	if (first_run){
@@ -112,9 +123,108 @@ static void *pdp_create(void *addr, int addrlen, const char *pdp_mac, int pdp_po
 	session->buffered_data = 0;
 	session->bytes_till_next_header = 0;
 	session->last_block_size = 0;
+	session->server_addrlen = 0;
+	session->revives_since_data = 0;
+	session->sends_since_revive = 0;
+	session->identity = sock;
+	session->bytes_received = 0;
+	if (addrlen > 0 && addrlen <= (int)sizeof(session->server_addr)){
+		memcpy(session->server_addr, addr, addrlen);
+		session->server_addrlen = addrlen;
+	}
+	if (pdp_revive_enabled){
+		native_enable_keepalive(sock);
+	}
 
 	*state = AEMU_POSTOFFICE_CLIENT_OK;
 	return session;
+}
+
+// Drop a block whose payload was only partly received; the new connection
+// starts at a block boundary. A complete block not yet counted is kept.
+static void pdp_discard_partial_block(struct pdp_session *session){
+	if (session->bytes_till_next_header > 0){
+		int partial = (int)sizeof(aemu_postoffice_pdp) + session->last_block_size - session->bytes_till_next_header;
+		session->recv_ring_buf_used = session->recv_ring_buf_used - partial;
+	}else if (session->last_block_size != 0){
+		session->buffered_data = session->buffered_data + session->last_block_size;
+	}
+	session->bytes_till_next_header = 0;
+	session->last_block_size = 0;
+}
+
+// Reconnect with the original init packet onto the same native socket number.
+// At most two attempts between proofs of a working connection (a receive, or
+// 256 sends), so a relay that rejects the session still ends it as before.
+// Never swaps the connection under the other direction's in-flight operation,
+// which could otherwise continue a half-written datagram on the new stream.
+static bool pdp_reconnect(struct pdp_session *session);
+
+static bool pdp_revive(struct pdp_session *session, bool from_send){
+	if (!pdp_revive_enabled || session->abort || session->server_addrlen <= 0 || session->revives_since_data >= 2 ||
+		(from_send ? session->recving : session->sending)){
+		return false;
+	}
+	session->revives_since_data = session->revives_since_data + 1;
+	return pdp_reconnect(session);
+}
+
+unsigned int aemu_post_office_pdp_bytes_received(void *pdp_handle){
+	if (pdp_handle == NULL){
+		return 0;
+	}
+	return ((struct pdp_session *)pdp_handle)->bytes_received;
+}
+
+// A relay can keep a TCP stream alive (ACKing keepalives) yet stop forwarding
+// to it. The caller knows its peer is sending; a fresh session replaces the
+// silent one on the relay. Never runs under an in-flight operation.
+bool aemu_post_office_pdp_force_revive(void *pdp_handle){
+	struct pdp_session *session = (struct pdp_session *)pdp_handle;
+	if (session == NULL || !pdp_revive_enabled || session->dead || session->abort || session->sock < 0 ||
+		session->server_addrlen <= 0 || session->sending || session->recving){
+		return false;
+	}
+	lock_drain_mutex();
+	bool revived = pdp_reconnect(session);
+	unlock_drain_mutex();
+	return revived;
+}
+
+static bool pdp_reconnect(struct pdp_session *session){
+	session->sends_since_revive = 0;
+
+	struct aemu_postoffice_init init_packet = {0};
+	init_packet.init_type = AEMU_POSTOFFICE_INIT_PDP;
+	memcpy(init_packet.src_addr, session->pdp_mac, 6);
+	init_packet.sport = session->pdp_port;
+
+	int sock = create_and_init_socket(session->server_addr, session->server_addrlen, (char *)&init_packet, sizeof(init_packet), __func__);
+	if (sock < 0){
+		LOG("%s: reconnect failed for port %d\n", __func__, session->pdp_port);
+		return false;
+	}
+	native_enable_keepalive(sock);
+	if (!native_replace_tcp_sock(session->sock, sock)){
+		// Windows/PSP: swap the handle; callers identify the session by
+		// session->identity, which stays the same.
+		native_close_tcp_sock(session->sock);
+		session->sock = sock;
+	}
+	pdp_discard_partial_block(session);
+	pdp_revive_total = pdp_revive_total + 1;
+	LOG("%s: reconnected port %d on socket %d\n", __func__, session->pdp_port, session->sock);
+	return true;
+}
+
+// Called with the drain mutex held.
+static int pdp_receive_failed(struct pdp_session *session){
+	if (pdp_revive(session, false)){
+		return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
+	}
+	native_close_tcp_sock(session->sock);
+	session->dead = true;
+	return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
 }
 
 void *pdp_create_v6(const struct aemu_post_office_sock6_addr *addr, const char *pdp_mac, int pdp_port, int *state){
@@ -169,11 +279,41 @@ int pdp_send(void *pdp_handle, const char *pdp_mac, int pdp_port, const char *bu
 	}
 	if (send_status < 0){
 		LOG("%s: failed sending datagram\n", __func__);
-		session->dead = true;
-		native_close_tcp_sock(session->sock);
-		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+		// Resend the whole datagram on a revived connection, which starts at a
+		// block boundary even if the old one failed part-way through it.
+		lock_drain_mutex();
+		bool revived = pdp_revive(session, true);
+		unlock_drain_mutex();
+		if (revived){
+			session->sending = true;
+			send_status = native_send_till_done(session->sock, packet, sizeof(pdp_header) + len, non_block, &session->abort);
+			session->sending = false;
+			if (send_status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK){
+				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
+			}
+			if (send_status == NATIVE_SOCK_ABORTED){
+				return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+			}
+		}
+		if (send_status < 0){
+			lock_drain_mutex();
+			if (!session->dead){
+				session->dead = true;
+				native_close_tcp_sock(session->sock);
+			}
+			unlock_drain_mutex();
+			return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+		}
 	}
 
+	// A send-only session never receives, so sustained sending also proves
+	// the connection and restores its revive budget.
+	if (session->revives_since_data > 0){
+		session->sends_since_revive = session->sends_since_revive + 1;
+		if (session->sends_since_revive >= 256){
+			session->revives_since_data = 0;
+		}
+	}
 	return AEMU_POSTOFFICE_CLIENT_OK;
 }
 
@@ -209,15 +349,11 @@ static int pdp_drain_blocks_to_ring_buf(struct pdp_session *session){
 			int peek_len = native_peek(session->sock, (char *)&header, sizeof(header));
 			if (peek_len == 0){
 				LOG("%s: remote closed the socket\n", __func__);
-				native_close_tcp_sock(session->sock);
-				session->dead = true;
-				return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+				return pdp_receive_failed(session);
 			}
 			if (peek_len == -1){
 				LOG("%s: failed peeking header\n", __func__);
-				native_close_tcp_sock(session->sock);
-				session->dead = true;
-				return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+				return pdp_receive_failed(session);
 			}
 			if (peek_len != sizeof(header)){
 				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
@@ -226,21 +362,16 @@ static int pdp_drain_blocks_to_ring_buf(struct pdp_session *session){
 			int recv_status = native_recv(session->sock, (char *)&header, sizeof(header));
 			if (recv_status == 0){
 				LOG("%s: remote closed the socket\n", __func__);
-				native_close_tcp_sock(session->sock);
-				session->dead = true;
-				return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+				return pdp_receive_failed(session);
 			}
 			if (recv_status == -1){
 				LOG("%s: failed receiving header\n", __func__);
-				native_close_tcp_sock(session->sock);
-				session->dead = true;
-				return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+				return pdp_receive_failed(session);
 			}
+			session->bytes_received = session->bytes_received + (unsigned int)recv_status;
 			if (header.size > AEMU_POSTOFFICE_PDP_BLOCK_MAX){
 				LOG("%s: remote sent unexpected amount of data\n", __func__);
-				native_close_tcp_sock(session->sock);
-				session->dead = true;
-				return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+				return pdp_receive_failed(session);
 			}
 
 			session->bytes_till_next_header = header.size;
@@ -275,16 +406,14 @@ static int pdp_drain_blocks_to_ring_buf(struct pdp_session *session){
 		}
 		if (recv_status == 0){
 			LOG("%s: remote closed the socket\n", __func__);
-			native_close_tcp_sock(session->sock);
-			session->dead = true;
-			return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+			return pdp_receive_failed(session);
 		}
 		if (recv_status == -1){
 			LOG("%s: failed receiving data\n", __func__);
-			native_close_tcp_sock(session->sock);
-			session->dead = true;
-			return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+			return pdp_receive_failed(session);
 		}
+		session->revives_since_data = 0;
+		session->bytes_received = session->bytes_received + (unsigned int)recv_status;
 		session->recv_ring_buf_used = session->recv_ring_buf_used + recv_status;
 		session->bytes_till_next_header = session->bytes_till_next_header - recv_status;
 	}
@@ -430,8 +559,18 @@ int pdp_is_dead(void *pdp_handle){
 
 	if (native_hung_up(session->sock)){
 		LOG("%s: the other side closed the listen socket\n", __func__);
+		lock_drain_mutex();
+		if (session->dead){
+			unlock_drain_mutex();
+			return 1;
+		}
+		if (!session->recving && pdp_revive(session, false)){
+			unlock_drain_mutex();
+			return 0;
+		}
 		session->dead = true;
 		native_close_tcp_sock(session->sock);
+		unlock_drain_mutex();
 		return 1;
 	}
 
