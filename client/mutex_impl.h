@@ -12,6 +12,8 @@ void unlock_sock_alloc_mutex();
 void init_drain_mutex();
 void lock_drain_mutex();
 void unlock_drain_mutex();
+// Nonzero when the lock was taken.
+int try_lock_drain_mutex();
 
 #ifdef __cplusplus
 }

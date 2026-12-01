@@ -23,3 +23,6 @@ void lock_drain_mutex(){
 void unlock_drain_mutex(){
 	sceKernelUnlockLwMutex(&drain_mutex, 1);
 }
+int try_lock_drain_mutex(){
+	return sceKernelTryLockLwMutex(&drain_mutex, 1) == 0;
+}

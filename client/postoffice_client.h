@@ -81,6 +81,38 @@ unsigned int aemu_post_office_pdp_bytes_received(void *pdp_handle);
 // Skips the error budget but never runs under an in-flight operation.
 bool aemu_post_office_pdp_force_revive(void *pdp_handle);
 
+// Crowded lobbies (RollbackPSPTekken v1.0.4). The relay closes a session once
+// ~500 KB waits for it, and in a full Battle Lobby every player sends to every
+// other several times a second. Call pdp_pump often from a background thread:
+// it moves waiting relay data off every live PDP session's connection into its
+// receive buffer, so nothing piles up on the relay while the game is busy.
+// A full buffer drops queued datagrams as a UDP buffer would, never the oldest
+// (the game may have peeked it) and never ones starting with the keep magic.
+// The pump only records stream errors; the next foreground receive acts on
+// them. Returns the sessions pumped, or -1 when a foreground call held the lock.
+int aemu_post_office_pdp_pump(void);
+// Datagrams whose payload starts with these 4 bytes are never dropped (NULL: none).
+void aemu_post_office_set_pdp_keep_magic(const char *magic);
+// Most bytes a session keeps queued (0 = the whole buffer).
+void aemu_post_office_pdp_set_recv_limit(void *pdp_handle, int bytes);
+
+struct aemu_post_office_pdp_stats{
+	uint16_t port;
+	bool dead;
+	int queued_bytes;
+	int peak_queued_bytes;
+	int limit_bytes;
+	unsigned int dropped_datagrams;
+	unsigned int dropped_bytes;
+	unsigned int pumped_bytes;
+	unsigned int received_bytes;
+	// Stream errors (the relay closed or broke the connection).
+	unsigned int failures;
+};
+bool aemu_post_office_pdp_stats(void *pdp_handle, struct aemu_post_office_pdp_stats *out);
+// By session slot (0..NUM_PDP_SESSIONS-1); false for an unused slot.
+bool aemu_post_office_pdp_stats_at(int index, struct aemu_post_office_pdp_stats *out);
+
 int pdp_get_native_sock(void *pdp_handle);
 int ptp_get_native_sock(void *ptp_handle);
 int ptp_listen_get_native_sock(void *ptp_listen_handle);

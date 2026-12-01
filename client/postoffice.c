@@ -23,6 +23,19 @@ unsigned int aemu_post_office_pdp_revives(void){
 	return pdp_revive_total;
 }
 
+// Datagrams starting with these 4 bytes are never dropped by a full buffer.
+static bool pdp_keep_magic_set = false;
+static char pdp_keep_magic[4];
+
+void aemu_post_office_set_pdp_keep_magic(const char *magic){
+	lock_drain_mutex();
+	pdp_keep_magic_set = magic != NULL;
+	if (magic != NULL){
+		memcpy(pdp_keep_magic, magic, 4);
+	}
+	unlock_drain_mutex();
+}
+
 int aemu_post_office_init(){
 	static bool first_run = true;
 	if (first_run){
@@ -136,6 +149,17 @@ static void *pdp_create(void *addr, int addrlen, const char *pdp_mac, int pdp_po
 		native_enable_keepalive(sock);
 	}
 
+	lock_drain_mutex();
+	session->pending_failure = false;
+	session->recv_limit = 0;
+	session->peak_used = 0;
+	session->dropped_datagrams = 0;
+	session->dropped_bytes = 0;
+	session->pumped_bytes = 0;
+	session->failures = 0;
+	session->pumpable = true;
+	unlock_drain_mutex();
+
 	*state = AEMU_POSTOFFICE_CLIENT_OK;
 	return session;
 }
@@ -185,8 +209,12 @@ bool aemu_post_office_pdp_force_revive(void *pdp_handle){
 		session->server_addrlen <= 0 || session->sending || session->recving){
 		return false;
 	}
+	// The background pump reads this socket under the drain mutex.
 	lock_drain_mutex();
 	bool revived = pdp_reconnect(session);
+	if (revived){
+		session->pending_failure = false;
+	}
 	unlock_drain_mutex();
 	return revived;
 }
@@ -219,12 +247,24 @@ static bool pdp_reconnect(struct pdp_session *session){
 
 // Called with the drain mutex held.
 static int pdp_receive_failed(struct pdp_session *session){
+	session->failures = session->failures + 1;
+	session->pending_failure = false;
 	if (pdp_revive(session, false)){
 		return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 	}
 	native_close_tcp_sock(session->sock);
 	session->dead = true;
 	return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+}
+
+// A stream error. The background pump only records it: reconnecting or
+// closing belongs to the thread that owns the session's receives.
+static int pdp_stream_failed(struct pdp_session *session, bool background){
+	if (background){
+		session->pending_failure = true;
+		return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
+	}
+	return pdp_receive_failed(session);
 }
 
 void *pdp_create_v6(const struct aemu_post_office_sock6_addr *addr, const char *pdp_mac, int pdp_port, int *state){
@@ -281,8 +321,12 @@ int pdp_send(void *pdp_handle, const char *pdp_mac, int pdp_port, const char *bu
 		LOG("%s: failed sending datagram\n", __func__);
 		// Resend the whole datagram on a revived connection, which starts at a
 		// block boundary even if the old one failed part-way through it.
+		// The background pump reads this socket under the drain mutex.
 		lock_drain_mutex();
 		bool revived = pdp_revive(session, true);
+		if (revived){
+			session->pending_failure = false;
+		}
 		unlock_drain_mutex();
 		if (revived){
 			session->sending = true;
@@ -333,61 +377,152 @@ static int consume_ring_buf(uint8_t *dst, int dst_size, const uint8_t *ring_buf,
 	return peeked;
 }
 
-static int pdp_drain_blocks_to_ring_buf(struct pdp_session *session){
+static int pdp_ring_limit(const struct pdp_session *session){
+	int ring_size = (int)sizeof(session->recv_ring_buf);
+	if (session->recv_limit > 0 && session->recv_limit < ring_size){
+		return session->recv_limit;
+	}
+	return ring_size;
+}
+
+// Bytes of complete datagrams at the start of the ring buffer.
+static int pdp_complete_bytes(const struct pdp_session *session){
+	int complete = session->recv_ring_buf_used;
+	if (session->bytes_till_next_header > 0){
+		complete = complete - ((int)sizeof(aemu_postoffice_pdp) + session->last_block_size - session->bytes_till_next_header);
+	}
+	return complete;
+}
+
+// Make room by dropping one queued datagram, as a full UDP receive buffer
+// would. The oldest datagram stays (the game may have peeked its size and
+// reads it next), and so do protected control datagrams; the next oldest goes.
+// Drain mutex held. Returns false when nothing can be dropped.
+static bool pdp_drop_one_queued(struct pdp_session *session){
+	const int ring_size = (int)sizeof(session->recv_ring_buf);
+	// Count a finished last block now, as the drain loop does at a boundary.
+	if (session->bytes_till_next_header == 0 && session->last_block_size != 0){
+		session->buffered_data = session->buffered_data + session->last_block_size;
+		session->last_block_size = 0;
+	}
+	const int complete = pdp_complete_bytes(session);
+	int offset = 0;
+	while (offset + (int)sizeof(aemu_postoffice_pdp) <= complete){
+		aemu_postoffice_pdp header;
+		peek_ring_buf((uint8_t *)&header, sizeof(header), (uint8_t *)session->recv_ring_buf, ring_size,
+			(session->recv_ring_buf_start + offset) % ring_size, session->recv_ring_buf_used - offset);
+		if (header.size > AEMU_POSTOFFICE_PDP_BLOCK_MAX){
+			return false;
+		}
+		const int payload = (int)header.size;
+		const int block = (int)sizeof(header) + payload;
+		if (offset + block > complete){
+			return false;
+		}
+		bool keep = offset == 0;
+		if (!keep && pdp_keep_magic_set && payload >= 4){
+			uint8_t head[4];
+			peek_ring_buf(head, 4, (uint8_t *)session->recv_ring_buf, ring_size,
+				(session->recv_ring_buf_start + offset + (int)sizeof(header)) % ring_size, session->recv_ring_buf_used - offset - (int)sizeof(header));
+			keep = memcmp(head, pdp_keep_magic, 4) == 0;
+		}
+		if (!keep){
+			// Close the gap: move the kept earlier datagrams forward by one block.
+			for (int i = offset - 1; i >= 0; i--){
+				session->recv_ring_buf[(session->recv_ring_buf_start + i + block) % ring_size] =
+					session->recv_ring_buf[(session->recv_ring_buf_start + i) % ring_size];
+			}
+			session->recv_ring_buf_start = (session->recv_ring_buf_start + block) % ring_size;
+			session->recv_ring_buf_used = session->recv_ring_buf_used - block;
+			session->buffered_data = session->buffered_data - payload;
+			session->dropped_datagrams = session->dropped_datagrams + 1;
+			session->dropped_bytes = session->dropped_bytes + (unsigned int)payload;
+			return true;
+		}
+		offset = offset + block;
+	}
+	return false;
+}
+
+// Drain mutex held. `background`: called by the pump, which never revives,
+// closes or reports a failure itself (see pdp_stream_failed).
+static int pdp_drain_blocks_to_ring_buf(struct pdp_session *session, bool background){
+	if (session->pending_failure){
+		if (background){
+			return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
+		}
+		return pdp_receive_failed(session);
+	}
+	const int ring_size = (int)sizeof(session->recv_ring_buf);
 	while (true){
-		int ring_buf_free = sizeof(session->recv_ring_buf) - session->recv_ring_buf_used;
+		int ring_buf_free = pdp_ring_limit(session) - session->recv_ring_buf_used;
 		if (session->bytes_till_next_header == 0){
 			if (session->last_block_size != 0){
 				session->buffered_data = session->buffered_data + session->last_block_size;
 				session->last_block_size = 0;
-			}
-			if (ring_buf_free < sizeof(aemu_postoffice_pdp)){
-				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 			}
 
 			aemu_postoffice_pdp header;
 			int peek_len = native_peek(session->sock, (char *)&header, sizeof(header));
 			if (peek_len == 0){
 				LOG("%s: remote closed the socket\n", __func__);
-				return pdp_receive_failed(session);
+				return pdp_stream_failed(session, background);
 			}
 			if (peek_len == -1){
 				LOG("%s: failed peeking header\n", __func__);
-				return pdp_receive_failed(session);
+				return pdp_stream_failed(session, background);
 			}
 			if (peek_len != sizeof(header)){
+				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
+			}
+			if (header.size > AEMU_POSTOFFICE_PDP_BLOCK_MAX){
+				LOG("%s: remote sent unexpected amount of data\n", __func__);
+				return pdp_stream_failed(session, background);
+			}
+			// Room for the whole datagram, so a block never waits half-read.
+			if (ring_buf_free < (int)sizeof(header) + (int)header.size){
+				if (pdp_drop_one_queued(session)){
+					continue;
+				}
 				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 			}
 
 			int recv_status = native_recv(session->sock, (char *)&header, sizeof(header));
 			if (recv_status == 0){
 				LOG("%s: remote closed the socket\n", __func__);
-				return pdp_receive_failed(session);
+				return pdp_stream_failed(session, background);
 			}
 			if (recv_status == -1){
 				LOG("%s: failed receiving header\n", __func__);
-				return pdp_receive_failed(session);
+				return pdp_stream_failed(session, background);
+			}
+			if (recv_status != (int)sizeof(header)){
+				// The peek saw a whole header, so this cannot happen; treat
+				// it as a broken stream rather than lose the block boundary.
+				return pdp_stream_failed(session, background);
 			}
 			session->bytes_received = session->bytes_received + (unsigned int)recv_status;
-			if (header.size > AEMU_POSTOFFICE_PDP_BLOCK_MAX){
-				LOG("%s: remote sent unexpected amount of data\n", __func__);
-				return pdp_receive_failed(session);
+			if (background){
+				session->pumped_bytes = session->pumped_bytes + (unsigned int)recv_status;
 			}
 
 			session->bytes_till_next_header = header.size;
 			session->last_block_size = header.size;
 			uint8_t *header_bytes = (uint8_t *)&header;
-			int ring_buf_end = (session->recv_ring_buf_start + session->recv_ring_buf_used) % sizeof(session->recv_ring_buf);
-			for (int i = 0;i < sizeof(header);i++){
-				int ring_buf_offset = (ring_buf_end + i) % sizeof(session->recv_ring_buf);
+			int ring_buf_end = (session->recv_ring_buf_start + session->recv_ring_buf_used) % ring_size;
+			for (int i = 0;i < (int)sizeof(header);i++){
+				int ring_buf_offset = (ring_buf_end + i) % ring_size;
 				session->recv_ring_buf[ring_buf_offset] = header_bytes[i];
 			}
 			session->recv_ring_buf_used = session->recv_ring_buf_used + sizeof(header);
+			if (session->recv_ring_buf_used > session->peak_used){
+				session->peak_used = session->recv_ring_buf_used;
+			}
 			continue;
 		}
 
-		int ring_buf_end = (session->recv_ring_buf_start + session->recv_ring_buf_used) % sizeof(session->recv_ring_buf);
-		int linear_size_from_end = sizeof(session->recv_ring_buf) - ring_buf_end;
+		int ring_buf_end = (session->recv_ring_buf_start + session->recv_ring_buf_used) % ring_size;
+		int linear_size_from_end = ring_size - ring_buf_end;
 		int to_consume = ring_buf_free;
 		if (to_consume > linear_size_from_end){
 			to_consume = linear_size_from_end;
@@ -396,7 +531,11 @@ static int pdp_drain_blocks_to_ring_buf(struct pdp_session *session){
 			to_consume = session->bytes_till_next_header;
 		}
 
-		if (to_consume == 0){
+		if (to_consume <= 0){
+			// Only if the limit was lowered under a block being received.
+			if (pdp_drop_one_queued(session)){
+				continue;
+			}
 			return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 		}
 
@@ -406,26 +545,23 @@ static int pdp_drain_blocks_to_ring_buf(struct pdp_session *session){
 		}
 		if (recv_status == 0){
 			LOG("%s: remote closed the socket\n", __func__);
-			return pdp_receive_failed(session);
+			return pdp_stream_failed(session, background);
 		}
 		if (recv_status == -1){
 			LOG("%s: failed receiving data\n", __func__);
-			return pdp_receive_failed(session);
+			return pdp_stream_failed(session, background);
 		}
 		session->revives_since_data = 0;
 		session->bytes_received = session->bytes_received + (unsigned int)recv_status;
+		if (background){
+			session->pumped_bytes = session->pumped_bytes + (unsigned int)recv_status;
+		}
 		session->recv_ring_buf_used = session->recv_ring_buf_used + recv_status;
+		if (session->recv_ring_buf_used > session->peak_used){
+			session->peak_used = session->recv_ring_buf_used;
+		}
 		session->bytes_till_next_header = session->bytes_till_next_header - recv_status;
 	}
-}
-
-static int pdp_drain_blocks_to_ring_buf_locked(struct pdp_session *session){
-	session->recving = true;
-	lock_drain_mutex();
-	int result = pdp_drain_blocks_to_ring_buf(session);
-	unlock_drain_mutex();
-	session->recving = false;
-	return result;
 }
 
 int pdp_recv(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len, bool non_block){
@@ -437,56 +573,51 @@ int pdp_recv(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len
 		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
 	}
 
+	// The ring buffer is read under the drain mutex: the background pump
+	// appends to it and may drop queued datagrams (never the oldest).
+	aemu_postoffice_pdp header;
 	while (true){
 		if (session->abort){
 			return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
 		}
-		int drain_result = pdp_drain_blocks_to_ring_buf_locked(session);
+		session->recving = true;
+		lock_drain_mutex();
+		int drain_result = pdp_drain_blocks_to_ring_buf(session, false);
 		if (drain_result == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD){
+			unlock_drain_mutex();
+			session->recving = false;
 			return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
 		}
 		// AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK
 
-		aemu_postoffice_pdp header;
 		int peeked = peek_ring_buf((uint8_t *)&header, sizeof(header), (uint8_t *)session->recv_ring_buf, sizeof(session->recv_ring_buf), session->recv_ring_buf_start, session->recv_ring_buf_used);
-		if (peeked != sizeof(header)){
-			if (non_block){
-				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
-			}else{
-				// yield so that on the PSP new data can get into the recv buffer
-				delay(0);
-				continue;
-			}
+		if (peeked == sizeof(header) && (int)sizeof(header) + (int)header.size <= session->recv_ring_buf_used){
+			break;  // Keeps the mutex.
 		}
-
-		int total_size = sizeof(header) + header.size;
-		if (total_size > session->recv_ring_buf_used){
-			if (non_block){
-				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
-			}else{
-				// yield so that on the PSP new data can get into the recv buffer
-				delay(0);
-				continue;
-			}
+		unlock_drain_mutex();
+		session->recving = false;
+		if (non_block){
+			return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 		}
-
-		break;
+		// yield so that on the PSP new data can get into the recv buffer
+		delay(0);
 	}
 
-	aemu_postoffice_pdp header;
-	peek_ring_buf((uint8_t *)&header, sizeof(header), (uint8_t *)session->recv_ring_buf, sizeof(session->recv_ring_buf), session->recv_ring_buf_start, session->recv_ring_buf_used);
+	int result = AEMU_POSTOFFICE_CLIENT_OK;
 	*pdp_port = header.port;
 	memcpy(pdp_mac, header.addr, 6);
 	if (header.size > *len){
 		*len = header.size;
-		return AEMU_POSTOFFICE_CLIENT_SESSION_DATA_TRUNC;
+		result = AEMU_POSTOFFICE_CLIENT_SESSION_DATA_TRUNC;
+	}else{
+		consume_ring_buf((uint8_t *)&header, sizeof(header), (uint8_t *)session->recv_ring_buf, sizeof(session->recv_ring_buf), &session->recv_ring_buf_start, &session->recv_ring_buf_used);
+		consume_ring_buf((uint8_t *)buf, header.size, (uint8_t *)session->recv_ring_buf, sizeof(session->recv_ring_buf), &session->recv_ring_buf_start, &session->recv_ring_buf_used);
+		session->buffered_data = session->buffered_data - header.size;
+		*len = header.size;
 	}
-	consume_ring_buf((uint8_t *)&header, sizeof(header), (uint8_t *)session->recv_ring_buf, sizeof(session->recv_ring_buf), &session->recv_ring_buf_start, &session->recv_ring_buf_used);
-	consume_ring_buf((uint8_t *)buf, header.size, (uint8_t *)session->recv_ring_buf, sizeof(session->recv_ring_buf), &session->recv_ring_buf_start, &session->recv_ring_buf_used);
-	session->buffered_data = session->buffered_data - header.size;
-	*len = header.size;
-
-	return AEMU_POSTOFFICE_CLIENT_OK;
+	unlock_drain_mutex();
+	session->recving = false;
+	return result;
 }
 
 void pdp_delete(void *pdp_handle){
@@ -503,9 +634,13 @@ void pdp_delete(void *pdp_handle){
 		delay(50);
 	}while(session->sending || session->recving);
 
+	// The background pump reads sessions under the drain mutex.
+	lock_drain_mutex();
+	session->pumpable = false;
 	if (!session->dead)
 		native_close_tcp_sock(session->sock);
 	session->sock = -1;
+	unlock_drain_mutex();
 }
 
 int pdp_peek_next_size(void *pdp_handle){
@@ -515,21 +650,22 @@ int pdp_peek_next_size(void *pdp_handle){
 		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
 	}
 
-	int drain_result = pdp_drain_blocks_to_ring_buf_locked(session);
-	if (drain_result == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD){
-		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+	session->recving = true;
+	lock_drain_mutex();
+	int result = pdp_drain_blocks_to_ring_buf(session, false);
+	if (result != AEMU_POSTOFFICE_CLIENT_SESSION_DEAD){
+		result = 0;
+		if (session->recv_ring_buf_used >= (int)sizeof(aemu_postoffice_pdp)){
+			aemu_postoffice_pdp header;
+			peek_ring_buf((uint8_t *)&header, sizeof(header), (uint8_t *)session->recv_ring_buf, sizeof(session->recv_ring_buf), session->recv_ring_buf_start, session->recv_ring_buf_used);
+			if (session->buffered_data >= (int)header.size){
+				result = header.size;
+			}
+		}
 	}
-
-	if (session->recv_ring_buf_used < sizeof(aemu_postoffice_pdp)){
-		return 0;
-	}
-
-	aemu_postoffice_pdp header;
-	peek_ring_buf((uint8_t *)&header, sizeof(header), (uint8_t *)session->recv_ring_buf, sizeof(session->recv_ring_buf), session->recv_ring_buf_start, session->recv_ring_buf_used);
-	if (session->buffered_data >= header.size){
-		return header.size;
-	}
-	return 0;
+	unlock_drain_mutex();
+	session->recving = false;
+	return result;
 }
 
 int pdp_buffered_data_size(void *pdp_handle){
@@ -539,12 +675,15 @@ int pdp_buffered_data_size(void *pdp_handle){
 		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
 	}
 
-	int drain_result = pdp_drain_blocks_to_ring_buf_locked(session);
-	if (drain_result == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD){
-		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+	session->recving = true;
+	lock_drain_mutex();
+	int result = pdp_drain_blocks_to_ring_buf(session, false);
+	if (result != AEMU_POSTOFFICE_CLIENT_SESSION_DEAD){
+		result = session->buffered_data;
 	}
-
-	return session->buffered_data;
+	unlock_drain_mutex();
+	session->recving = false;
+	return result;
 }
 
 int pdp_is_dead(void *pdp_handle){
@@ -559,12 +698,14 @@ int pdp_is_dead(void *pdp_handle){
 
 	if (native_hung_up(session->sock)){
 		LOG("%s: the other side closed the listen socket\n", __func__);
+		// The background pump reads this socket under the drain mutex.
 		lock_drain_mutex();
 		if (session->dead){
 			unlock_drain_mutex();
 			return 1;
 		}
 		if (!session->recving && pdp_revive(session, false)){
+			session->pending_failure = false;
 			unlock_drain_mutex();
 			return 0;
 		}
@@ -575,6 +716,75 @@ int pdp_is_dead(void *pdp_handle){
 	}
 
 	return 0;
+}
+
+int aemu_post_office_pdp_pump(void){
+	if (!try_lock_drain_mutex()){
+		return -1;
+	}
+	int pumped = 0;
+	for (int i = 0;i < NUM_PDP_SESSIONS;i++){
+		struct pdp_session *session = &pdp_sessions[i];
+		if (!session->pumpable || session->dead || session->abort || session->sock < 0 || session->pending_failure){
+			continue;
+		}
+		pdp_drain_blocks_to_ring_buf(session, true);
+		pumped = pumped + 1;
+	}
+	unlock_drain_mutex();
+	return pumped;
+}
+
+void aemu_post_office_pdp_set_recv_limit(void *pdp_handle, int bytes){
+	struct pdp_session *session = (struct pdp_session *)pdp_handle;
+	if (session == NULL){
+		return;
+	}
+	// Room for the oldest datagram (kept for the game) plus a new one.
+	const int minimum = 2 * ((int)sizeof(aemu_postoffice_pdp) + AEMU_POSTOFFICE_PDP_BLOCK_MAX);
+	if (bytes > 0 && bytes < minimum){
+		bytes = minimum;
+	}
+	lock_drain_mutex();
+	session->recv_limit = bytes;
+	unlock_drain_mutex();
+}
+
+static bool pdp_fill_stats(const struct pdp_session *session, struct aemu_post_office_pdp_stats *out){
+	if (!session->pumpable){
+		return false;
+	}
+	out->port = (uint16_t)session->pdp_port;
+	out->dead = session->dead || session->abort;
+	out->queued_bytes = session->recv_ring_buf_used;
+	out->peak_queued_bytes = session->peak_used;
+	out->limit_bytes = pdp_ring_limit(session);
+	out->dropped_datagrams = session->dropped_datagrams;
+	out->dropped_bytes = session->dropped_bytes;
+	out->pumped_bytes = session->pumped_bytes;
+	out->received_bytes = session->bytes_received;
+	out->failures = session->failures + (session->pending_failure ? 1 : 0);
+	return true;
+}
+
+bool aemu_post_office_pdp_stats(void *pdp_handle, struct aemu_post_office_pdp_stats *out){
+	if (pdp_handle == NULL || out == NULL){
+		return false;
+	}
+	lock_drain_mutex();
+	bool ok = pdp_fill_stats((const struct pdp_session *)pdp_handle, out);
+	unlock_drain_mutex();
+	return ok;
+}
+
+bool aemu_post_office_pdp_stats_at(int index, struct aemu_post_office_pdp_stats *out){
+	if (index < 0 || index >= NUM_PDP_SESSIONS || out == NULL){
+		return false;
+	}
+	lock_drain_mutex();
+	bool ok = pdp_fill_stats(&pdp_sessions[index], out);
+	unlock_drain_mutex();
+	return ok;
 }
 
 int pdp_send_buf_not_full(void *pdp_handle){

@@ -7,13 +7,19 @@
 #include "postoffice_client.h"
 #include "../aemu_postoffice_packets.h"
 
+// Received relay data waiting for the game. A crowded Battle Lobby sends far
+// more than one datagram's worth while the game is busy; the relay closes a
+// session once ~500 KB waits for it, so the client keeps reading into here and
+// drops the oldest queued datagrams (as a full UDP buffer would) instead.
+#define AEMU_POSTOFFICE_PDP_RECV_BUF (128 * 1024)
+
 struct pdp_session{
 	char *pdp_mac[6];
 	int16_t pdp_port;
 	int sock;
 	bool dead;
 	bool abort;
-	char recv_ring_buf[AEMU_POSTOFFICE_PDP_BLOCK_MAX + sizeof(aemu_postoffice_pdp)];
+	char recv_ring_buf[AEMU_POSTOFFICE_PDP_RECV_BUF];
 	int recv_ring_buf_start;
 	int recv_ring_buf_used;
 	int buffered_data;
@@ -31,6 +37,19 @@ struct pdp_session{
 	int identity;
 	// Bytes read from the relay stream; lets a caller see a silent link.
 	unsigned int bytes_received;
+	// Background pump (aemu_post_office_pdp_pump). All below change only under
+	// the drain mutex. A session is pumped only while `pumpable`.
+	bool pumpable;
+	// The pump hit a stream error; the next foreground receive handles it
+	// (revive or end), so the pump never reconnects or closes a session.
+	bool pending_failure;
+	// Most bytes kept queued (0 = the whole ring buffer).
+	int recv_limit;
+	int peak_used;
+	unsigned int dropped_datagrams;
+	unsigned int dropped_bytes;
+	unsigned int pumped_bytes;
+	unsigned int failures;
 };
 
 struct ptp_listen_session{

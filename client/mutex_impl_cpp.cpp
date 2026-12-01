@@ -21,5 +21,8 @@ void lock_drain_mutex(){
 void unlock_drain_mutex(){
 	drain_mutex.unlock();
 }
+int try_lock_drain_mutex(){
+	return drain_mutex.try_lock() ? 1 : 0;
+}
 
 }
